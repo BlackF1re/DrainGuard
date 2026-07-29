@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">DrainGuard</string>
+    <string name="widget_collecting">Сбор данных…</string>
+    <string name="widget_open_app">Откройте приложение</string>
+</resources>
