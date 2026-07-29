@@ -28,6 +28,12 @@ object Exporters {
         share(context, file, "application/json", "Экспорт настроек DrainGuard")
     }
 
+    fun diagnosticReport(context: Context, content: String) {
+        val file = File(context.cacheDir, "drainguard-diagnostics.txt")
+        file.writeText(content)
+        share(context, file, "text/plain", "DrainGuard diagnostics")
+    }
+
     fun chartPng(context: Context, samples: List<BatterySample>) {
         if (samples.size < 2) {
             Toast.makeText(context, "Для экспорта графика нужно хотя бы два измерения", Toast.LENGTH_LONG).show()

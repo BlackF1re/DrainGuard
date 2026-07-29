@@ -46,8 +46,12 @@ import dev.drainguard.monitor.BatteryMonitorService
 import kotlin.math.roundToInt
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.RU }
+private data class MonitorUiSnapshot(val slots: List<MonitorSlot>, val readings: List<RateReading>, val history: List<BatterySample>, val monitoring: Boolean)
 
 @Composable private fun tr(russian: String, english: String): String =
     if (LocalAppLanguage.current == AppLanguage.EN) english else russian
@@ -95,10 +99,23 @@ private fun DrainGuardApp(activity: MainActivity) {
     var deletingSlot by remember { mutableStateOf<MonitorSlot?>(null) }
     var showBatteryOptimization by remember { mutableStateOf(!isBatteryOptimizationIgnored(activity)) }
     var themeId by remember { mutableStateOf(store.themeId()) }
+    val scope = rememberCoroutineScope()
     val systemTheme = themeId == "system"
     val palette = appPalettes.firstOrNull { it.id == themeId } ?: appPalettes.first()
     val useDarkTheme = if (systemTheme) isSystemInDarkTheme() else palette.isDark
-    fun refresh() { slots = store.slots(); readings = slots.map { store.rate(it) }; history = store.samplesSince(System.currentTimeMillis() - historyDays * 86_400_000L); enabled = isServiceRunning(activity) }
+    fun refresh() = scope.launch {
+        val selectedDays = historyDays
+        val snapshot = withContext(Dispatchers.IO) {
+            val currentSlots = store.slots()
+            MonitorUiSnapshot(
+                slots = currentSlots,
+                readings = currentSlots.map { store.rate(it) },
+                history = store.samplesSince(System.currentTimeMillis() - selectedDays * 86_400_000L),
+                monitoring = isServiceRunning(activity),
+            )
+        }
+        slots = snapshot.slots; readings = snapshot.readings; history = snapshot.history; enabled = snapshot.monitoring
+    }
     LaunchedEffect(Unit) {
         while (true) {
             refresh()
@@ -144,7 +161,7 @@ private fun DrainGuardApp(activity: MainActivity) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
             ) {
-                item { MonitorOverview(enabled, readings.firstOrNull { it.slot.enabled }, slots.any { it.enabled }, onChange = { on ->
+                item { MonitorOverview(enabled, readings.firstOrNull { it.slot.enabled }, history.lastOrNull(), slots.any { it.enabled }, onChange = { on ->
                     store.setMonitoringRequested(on)
                     if (on) activity.startForegroundService(Intent(activity, BatteryMonitorService::class.java)) else activity.stopService(Intent(activity, BatteryMonitorService::class.java))
                     enabled = on; refresh()
@@ -162,7 +179,7 @@ private fun DrainGuardApp(activity: MainActivity) {
                     refresh()
                 }) }
                 item { AddSlotCard(onClick = { showAdd = true }) }
-                item { HistoryPanel(history, historyDays, onRange = { selected -> historyDays = selected; history = store.samplesSince(System.currentTimeMillis() - selected * 86_400_000L) }) }
+                item { HistoryPanel(history, historyDays, onRange = { selected -> historyDays = selected; refresh() }) }
             }
         }
         val slotPendingEdit = editingSlot
@@ -227,6 +244,9 @@ private fun DrainGuardApp(activity: MainActivity) {
     var confirmations by remember(initial) { mutableIntStateOf(initial.alertConfirmations) }
     var title by remember(initial) { mutableStateOf(initial.alertTitleTemplate) }
     var message by remember(initial) { mutableStateOf(initial.alertMessageTemplate) }
+    var showDiagnosticDetails by remember { mutableStateOf(false) }
+    var confirmHistoryClear by remember { mutableStateOf(false) }
+    var diagnosticRefresh by remember { mutableIntStateOf(0) }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Scaffold(
@@ -291,10 +311,111 @@ private fun DrainGuardApp(activity: MainActivity) {
                         TextButton(onClick = { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/BlackF1re/DrainGuard"))) }, contentPadding = PaddingValues(0.dp)) { Text("github.com/BlackF1re/DrainGuard") }
                         Text(tr("DrainGuard помогает замечать аномальный расход аккумулятора по скользящим интервалам. Расчёты и история остаются на устройстве; приложение не собирает и не отправляет телеметрию.", "DrainGuard spots unusual battery drain using rolling intervals. Calculations and history stay on the device; the app does not collect or send telemetry."), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } }
+                    item { DiagnosticsToolsSection(
+                        activity = activity,
+                        store = store,
+                        slots = slots,
+                        readings = readings,
+                        monitoring = monitoring,
+                        sampleIntervalMinutes = interval,
+                        expanded = showDiagnosticDetails,
+                        refresh = diagnosticRefresh,
+                        onToggle = { showDiagnosticDetails = !showDiagnosticDetails },
+                        onRefresh = { diagnosticRefresh++ },
+                        onClearHistory = { confirmHistoryClear = true },
+                    ) }
                 }
             }
         }
     }
+    if (confirmHistoryClear) AlertDialog(
+        onDismissRequest = { confirmHistoryClear = false },
+        title = { Text(tr("Очистить историю?", "Clear history?")) },
+        text = { Text(tr("Будут удалены только сохранённые измерения батареи. Слоты и настройки останутся без изменений.", "Only stored battery measurements will be deleted. Slots and settings are kept.")) },
+        confirmButton = { TextButton(onClick = { store.clearHistory(); store.logEvent("history", "Battery history cleared"); diagnosticRefresh++; confirmHistoryClear = false }) { Text(tr("Очистить", "Clear"), color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = { confirmHistoryClear = false }) { Text(tr("Отмена", "Cancel")) } },
+    )
+}
+
+@Composable private fun DiagnosticsToolsSection(
+    activity: MainActivity,
+    store: DrainGuardStore,
+    slots: List<MonitorSlot>,
+    readings: List<RateReading>,
+    monitoring: Boolean,
+    sampleIntervalMinutes: Int,
+    expanded: Boolean,
+    refresh: Int,
+    onToggle: () -> Unit,
+    onRefresh: () -> Unit,
+    onClearHistory: () -> Unit,
+) {
+    val latest = remember(refresh) { store.latest() }
+    val count = remember(refresh) { store.sampleCount() }
+    val oldest = remember(refresh) { store.oldestSample() }
+    val events = remember(refresh) { store.events().takeLast(8).asReversed() }
+    val battery = remember(refresh, expanded) { if (expanded) deviceBatteryInfo(activity) else null }
+    val notificationGranted = Build.VERSION.SDK_INT < 33 || activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    val testRequestedText = tr("Тестовый замер запрошен", "Test measurement requested")
+    val monitoringRequiredText = tr("Сначала включите мониторинг", "Enable monitoring first")
+    SettingsSection(tr("Инструменты диагностики", "Diagnostic tools")) {
+        Text(tr("Только техническая информация и безопасные проверки. Отчёт не содержит историю батареи.", "Technical status and safe checks only. The report does not include battery history."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(onClick = {
+                if (monitoring) {
+                    activity.startService(Intent(activity, BatteryMonitorService::class.java).setAction(BatteryMonitorService.ACTION_TEST_SAMPLE))
+                    Toast.makeText(activity, testRequestedText, Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(activity, monitoringRequiredText, Toast.LENGTH_SHORT).show()
+                onRefresh()
+            }) { Text(tr("Тестовый замер", "Test sample")) }
+            OutlinedButton(onClick = { postDiagnosticNotification(activity); store.logEvent("test", "Test notification sent"); onRefresh() }) { Text(tr("Тест уведомления", "Test alert")) }
+        }
+        OutlinedButton(onClick = onToggle, modifier = Modifier.fillMaxWidth()) { Text(if (expanded) tr("Скрыть подробности", "Hide details") else tr("Подробности и журнал", "Details and log")) }
+        if (expanded) {
+            DebugLine(tr("Уведомления", "Notifications"), if (notificationGranted) tr("разрешены", "allowed") else tr("не разрешены", "not allowed"))
+            DebugLine(tr("Режим энергосбережения", "Power saver"), if (isPowerSaveMode(activity)) tr("включён", "on") else tr("выключен", "off"))
+            DebugLine(tr("Режим Doze", "Doze mode"), if (isDeviceIdleMode(activity)) tr("активен", "active") else tr("не активен", "inactive"))
+            DebugLine(tr("Текущий аккумулятор", "Current battery"), battery?.let { "${it.level}% · ${if (it.charging) tr("зарядка", "charging") else tr("разряд", "discharging")}" } ?: tr("недоступно", "unavailable"))
+            battery?.let {
+                DebugLine(tr("Температура / напряжение", "Temperature / voltage"), "${it.temperatureTenthsC / 10.0}°C · ${it.voltageMv} mV")
+                DebugLine(tr("Ток / остаток", "Current / charge"), "${it.currentUa?.div(1000)} mA · ${it.chargeCounterMah ?: "—"} mAh")
+            }
+            DebugLine(tr("Планировщик", "Scheduler"), if (monitoring) tr("каждые $sampleIntervalMinutes мин", "every $sampleIntervalMinutes min") else tr("не запущен", "not running"))
+            DebugLine(tr("Хранилище", "Storage"), "$count ${tr("измерений", "samples")} · ${oldest?.let { timeLabel(it.timestamp).replace("\n", " ") } ?: "—"} — ${latest?.let { timeLabel(it.timestamp).replace("\n", " ") } ?: "—"}")
+            Text(tr("Слоты", "Slots"), style = MaterialTheme.typography.labelLarge)
+            slots.forEach { slot ->
+                val reading = readings.firstOrNull { it.slot.id == slot.id }
+                val status = when {
+                    !slot.enabled -> tr("выключен", "off")
+                    reading?.ratePerHour == null -> tr("копит данные", "collecting data")
+                    else -> formatValue(if (slot.metric == SlotMetric.PERCENT) reading.ratePerHour else reading.mahPerHour ?: 0.0, slot.metric)
+                }
+                DebugLine(slot.label, status)
+            }
+            if (events.isNotEmpty()) {
+                Text(tr("Последние события", "Recent events"), style = MaterialTheme.typography.labelLarge)
+                events.forEach { event -> DebugLine(timeLabel(event.timestamp).replace("\n", " "), "${event.type}: ${event.detail}") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = { Exporters.diagnosticReport(activity, diagnosticReport(activity, store, slots, monitoring, count, latest, battery)); store.logEvent("export", "Diagnostic report shared"); onRefresh() }) { Text(tr("Экспорт отчёта", "Export report")) }
+                OutlinedButton(onClick = onClearHistory) { Text(tr("Очистить историю", "Clear history"), color = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
+}
+
+private fun diagnosticReport(activity: MainActivity, store: DrainGuardStore, slots: List<MonitorSlot>, monitoring: Boolean, count: Int, latest: BatterySample?, battery: DeviceBatteryInfo?): String = buildString {
+    appendLine("DrainGuard diagnostic report")
+    appendLine("Version: ${BuildConfig.VERSION_NAME}")
+    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE}")
+    appendLine("Monitoring: $monitoring; restore after reboot: ${store.monitoringRequested()}")
+    appendLine("Notifications allowed: ${Build.VERSION.SDK_INT < 33 || activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED}")
+    appendLine("Battery optimization ignored: ${isBatteryOptimizationIgnored(activity)}; power saver: ${isPowerSaveMode(activity)}; doze: ${isDeviceIdleMode(activity)}")
+    appendLine("Stored samples: $count; latest: ${latest?.timestamp ?: "none"}")
+    appendLine("Live battery: ${battery?.level ?: "unknown"}%; charging=${battery?.charging}; temperature=${battery?.temperatureTenthsC?.div(10.0)}C; voltage=${battery?.voltageMv}mV")
+    appendLine("Slots: ${slots.joinToString { "${it.label} (${if (it.enabled) "on" else "off"}, ${it.minutes} min)" }}")
+    appendLine("Recent events:")
+    store.events().takeLast(12).forEach { appendLine("${it.timestamp} ${it.type}: ${it.detail}") }
 }
 
 @Composable private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -335,7 +456,7 @@ private fun DrainGuardApp(activity: MainActivity) {
     )
 }
 
-@Composable private fun MonitorOverview(enabled: Boolean, primaryReading: RateReading?, hasEnabledSlots: Boolean, onChange: (Boolean) -> Unit) {
+@Composable private fun MonitorOverview(enabled: Boolean, primaryReading: RateReading?, latestSample: BatterySample?, hasEnabledSlots: Boolean, onChange: (Boolean) -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
         shape = MaterialTheme.shapes.large,
@@ -345,6 +466,7 @@ private fun DrainGuardApp(activity: MainActivity) {
             if (enabled) {
                 val value = primaryReading?.ratePerHour?.let(::formatPercentPerHour) ?: tr("Собираем данные", "Collecting data")
                 Text(value, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+                latestSample?.let { sample -> Text("${sample.level}% · ${String.format(Locale.getDefault(), "%.1f°C", sample.temperatureTenthsC / 10.0)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSecondaryContainer) }
                 Text(primaryReading?.mahPerHour?.let(::formatMahPerHour) ?: tr("Текущий средний расход за основной слот", "Current average for the primary slot"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
                 OutlinedButton(onClick = { onChange(false) }) { Text(tr("Остановить мониторинг", "Stop monitoring")) }
             } else {
@@ -362,10 +484,12 @@ private data class ChartPoint(val timestamp: Long, val value: Float, val chargin
 
 @Composable private fun HistoryPanel(samples: List<BatterySample>, days: Int, onRange: (Int) -> Unit) {
     var metric by remember { mutableStateOf(HistoryMetric.PERCENT) }
-    val mahAvailable = samples.count { it.chargeCounterMah != null } >= 2
-    val allPoints = if (metric == HistoryMetric.PERCENT) samples.map { ChartPoint(it.timestamp, it.level.toFloat(), it.charging) }
+    val allPoints = remember(samples, metric) {
+        if (metric == HistoryMetric.PERCENT) samples.map { ChartPoint(it.timestamp, it.level.toFloat(), it.charging) }
         else samples.mapNotNull { sample -> sample.chargeCounterMah?.toFloat()?.let { ChartPoint(sample.timestamp, it, sample.charging) } }
-    val points = downsampleForChart(allPoints)
+    }
+    val mahAvailable = remember(samples) { samples.count { it.chargeCounterMah != null } >= 2 }
+    val points = remember(allPoints) { downsampleForChart(allPoints) }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

@@ -9,6 +9,8 @@ data class BatterySample(
     val chargeCounterMah: Long? = null,
 )
 
+data class DiagnosticEvent(val timestamp: Long, val type: String, val detail: String)
+
 data class MonitorSlot(
     val id: Long,
     val label: String,

@@ -26,7 +26,26 @@ class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.
         writableDatabase.execSQL("DELETE FROM samples WHERE timestamp < ?", arrayOf(sample.timestamp - retentionDays.coerceIn(1, 90) * 86_400_000L))
     }
 
-    fun latest(): BatterySample? = samplesSince(Long.MAX_VALUE - 31L * 86_400_000L).maxByOrNull { it.timestamp }
+    fun latest(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah FROM samples ORDER BY timestamp DESC LIMIT 1")
+
+    fun sampleCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM samples", null).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+
+    fun oldestSample(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah FROM samples ORDER BY timestamp ASC LIMIT 1")
+
+    fun clearHistory() = writableDatabase.delete("samples", null, null)
+
+    fun logEvent(type: String, detail: String, timestamp: Long = System.currentTimeMillis()) {
+        val events = events().toMutableList()
+        events += DiagnosticEvent(timestamp, type.take(32), detail.take(180))
+        preferences.edit().putString("diagnostic_events", JSONArray().apply {
+            events.takeLast(80).forEach { put(JSONObject().put("time", it.timestamp).put("type", it.type).put("detail", it.detail)) }
+        }.toString()).apply()
+    }
+
+    fun events(): List<DiagnosticEvent> = runCatching {
+        val array = JSONArray(preferences.getString("diagnostic_events", "[]") ?: "[]")
+        List(array.length()) { index -> array.getJSONObject(index).let { DiagnosticEvent(it.getLong("time"), it.getString("type"), it.getString("detail")) } }
+    }.getOrDefault(emptyList())
 
     fun samplesSince(from: Long): List<BatterySample> = readableDatabase.rawQuery(
         "SELECT timestamp, level, charging, temperature, charge_mah FROM samples WHERE timestamp >= ? ORDER BY timestamp ASC",
@@ -35,6 +54,11 @@ class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.
         buildList {
             while (cursor.moveToNext()) add(BatterySample(cursor.getLong(0), cursor.getInt(1), cursor.getInt(2) == 1, cursor.getInt(3), if (cursor.isNull(4)) null else cursor.getLong(4)))
         }
+    }
+
+    private fun oneSample(query: String): BatterySample? = readableDatabase.rawQuery(query, null).use { cursor ->
+        if (!cursor.moveToFirst()) return null
+        BatterySample(cursor.getLong(0), cursor.getInt(1), cursor.getInt(2) == 1, cursor.getInt(3), if (cursor.isNull(4)) null else cursor.getLong(4))
     }
 
     /** Returns null when the requested window crosses charging or lacks enough samples. */
