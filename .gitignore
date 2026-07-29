@@ -1,0 +1,10 @@
+/.gradle/
+/.kotlin/
+/build/
+/app/build/
+/captures/
+/screenshots/
+/*.png
+/local.properties
+*.iml
+.idea/
