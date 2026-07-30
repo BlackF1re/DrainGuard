@@ -6,31 +6,32 @@ import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
 
-class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.db", null, 2) {
+class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.db", null, 3) {
     private val preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE samples (timestamp INTEGER PRIMARY KEY, level INTEGER NOT NULL, charging INTEGER NOT NULL, temperature INTEGER NOT NULL, charge_mah INTEGER)")
+        db.execSQL("CREATE TABLE samples (timestamp INTEGER PRIMARY KEY, level INTEGER NOT NULL, charging INTEGER NOT NULL, temperature INTEGER NOT NULL, charge_mah INTEGER, screen_off INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE INDEX samples_time ON samples(timestamp)")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) db.execSQL("ALTER TABLE samples ADD COLUMN charge_mah INTEGER")
+        if (oldVersion < 3) db.execSQL("ALTER TABLE samples ADD COLUMN screen_off INTEGER NOT NULL DEFAULT 0")
     }
 
     fun add(sample: BatterySample, retentionDays: Int = 30) {
         writableDatabase.execSQL(
-            "INSERT OR REPLACE INTO samples(timestamp, level, charging, temperature, charge_mah) VALUES (?, ?, ?, ?, ?)",
-            arrayOf<Any?>(sample.timestamp, sample.level, if (sample.charging) 1 else 0, sample.temperatureTenthsC, sample.chargeCounterMah),
+            "INSERT OR REPLACE INTO samples(timestamp, level, charging, temperature, charge_mah, screen_off) VALUES (?, ?, ?, ?, ?, ?)",
+            arrayOf<Any?>(sample.timestamp, sample.level, if (sample.charging) 1 else 0, sample.temperatureTenthsC, sample.chargeCounterMah, if (sample.screenOff) 1 else 0),
         )
         // Keep 30 days. A one-minute cadence fits comfortably in this small local database.
         writableDatabase.execSQL("DELETE FROM samples WHERE timestamp < ?", arrayOf(sample.timestamp - retentionDays.coerceIn(1, 90) * 86_400_000L))
     }
 
-    fun latest(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah FROM samples ORDER BY timestamp DESC LIMIT 1")
+    fun latest(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah, screen_off FROM samples ORDER BY timestamp DESC LIMIT 1")
 
     fun sampleCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM samples", null).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
 
-    fun oldestSample(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah FROM samples ORDER BY timestamp ASC LIMIT 1")
+    fun oldestSample(): BatterySample? = oneSample("SELECT timestamp, level, charging, temperature, charge_mah, screen_off FROM samples ORDER BY timestamp ASC LIMIT 1")
 
     fun clearHistory() = writableDatabase.delete("samples", null, null)
 
@@ -48,35 +49,49 @@ class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.
     }.getOrDefault(emptyList())
 
     fun samplesSince(from: Long): List<BatterySample> = readableDatabase.rawQuery(
-        "SELECT timestamp, level, charging, temperature, charge_mah FROM samples WHERE timestamp >= ? ORDER BY timestamp ASC",
+        "SELECT timestamp, level, charging, temperature, charge_mah, screen_off FROM samples WHERE timestamp >= ? ORDER BY timestamp ASC",
         arrayOf(from.toString()),
     ).use { cursor ->
         buildList {
-            while (cursor.moveToNext()) add(BatterySample(cursor.getLong(0), cursor.getInt(1), cursor.getInt(2) == 1, cursor.getInt(3), if (cursor.isNull(4)) null else cursor.getLong(4)))
+            while (cursor.moveToNext()) add(cursor.toSample())
         }
     }
 
     private fun oneSample(query: String): BatterySample? = readableDatabase.rawQuery(query, null).use { cursor ->
         if (!cursor.moveToFirst()) return null
-        BatterySample(cursor.getLong(0), cursor.getInt(1), cursor.getInt(2) == 1, cursor.getInt(3), if (cursor.isNull(4)) null else cursor.getLong(4))
+        cursor.toSample()
     }
+
+    private fun sampleAtOrBefore(timestamp: Long): BatterySample? = readableDatabase.rawQuery(
+        "SELECT timestamp, level, charging, temperature, charge_mah, screen_off FROM samples WHERE timestamp <= ? ORDER BY timestamp DESC LIMIT 1",
+        arrayOf(timestamp.toString()),
+    ).use { cursor -> if (cursor.moveToFirst()) cursor.toSample() else null }
+
+    private fun android.database.Cursor.toSample() = BatterySample(
+        getLong(0), getInt(1), getInt(2) == 1, getInt(3), if (isNull(4)) null else getLong(4), getInt(5) == 1,
+    )
 
     /** Returns null when the requested window crosses charging or lacks enough samples. */
     fun rate(slot: MonitorSlot, now: Long = System.currentTimeMillis()): RateReading {
-        val requestedStart = now - slot.minutes * 60_000L
-        val window = samplesSince(requestedStart)
-        // Unless explicitly requested, a charge cycle must never be interpreted as drain.
-        if (!slot.includeCharging && window.lastOrNull()?.charging == true) return RateReading(slot, null, 0)
-        val lastCharge = if (slot.includeCharging) -1 else window.indexOfLast { it.charging }
-        val points = window.drop(lastCharge + 1)
-        val last = points.lastOrNull()
-        val first = points.firstOrNull()
-        if (last == null || first == null || last.timestamp == first.timestamp || (!slot.includeCharging && last.charging)) return RateReading(slot, null, 0)
-        val elapsed = last.timestamp - first.timestamp
-        // Do not report a "one hour" figure based on a two-minute startup sample.
-        if (elapsed < minOf(slot.minutes * 60_000L, 10 * 60_000L)) return RateReading(slot, null, elapsed)
-        val hourly = RateCalculator.hourlyDelta(first.level.toLong(), last.level.toLong(), elapsed, !slot.includeCharging)
-        val mah = if (first.chargeCounterMah != null && last.chargeCounterMah != null) RateCalculator.hourlyDelta(first.chargeCounterMah, last.chargeCounterMah, elapsed, false) else null
+        val last = latest() ?: return RateReading(slot, null, 0)
+        // Use the latest completed measurement as the end of a precise fixed-length window.
+        // This keeps a 15-minute slot a 15-minute average even if the UI is opened between ticks.
+        val requestedStart = last.timestamp - slot.minutes * 60_000L
+        val boundary = sampleAtOrBefore(requestedStart) ?: return RateReading(slot, null, 0)
+        val window = samplesSince(boundary.timestamp)
+        val next = window.firstOrNull { it.timestamp >= requestedStart } ?: return RateReading(slot, null, 0)
+        val fullWindow = window.filter { it.timestamp >= requestedStart }
+        if (!slot.includeCharging && (boundary.charging || fullWindow.any { it.charging })) return RateReading(slot, null, 0)
+        if (slot.screenOffOnly && (!boundary.screenOff || fullWindow.any { !it.screenOff })) return RateReading(slot, null, 0)
+        val boundaryFraction = if (next.timestamp == boundary.timestamp) 0.0 else
+            (requestedStart - boundary.timestamp).toDouble() / (next.timestamp - boundary.timestamp)
+        val startLevel = boundary.level + (next.level - boundary.level) * boundaryFraction
+        val startMah = if (boundary.chargeCounterMah != null && next.chargeCounterMah != null) {
+            boundary.chargeCounterMah + (next.chargeCounterMah - boundary.chargeCounterMah) * boundaryFraction
+        } else null
+        val elapsed = slot.minutes * 60_000L
+        val hourly = RateCalculator.hourlyDelta(startLevel, last.level.toDouble(), elapsed, !slot.includeCharging)
+        val mah = if (startMah != null && last.chargeCounterMah != null) RateCalculator.hourlyDelta(startMah, last.chargeCounterMah.toDouble(), elapsed, false) else null
         return RateReading(slot, hourly, elapsed, mah)
     }
 
@@ -92,7 +107,7 @@ class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.
         val array = JSONArray()
         slots.forEach { slot -> array.put(JSONObject().apply {
             put("id", slot.id); put("label", slot.label); put("minutes", slot.minutes)
-            put("threshold", slot.thresholdPerHour); put("enabled", slot.enabled); put("alerts", slot.alertsEnabled); put("includeCharging", slot.includeCharging); put("metric", slot.metric.name)
+            put("threshold", slot.thresholdPerHour); put("enabled", slot.enabled); put("alerts", slot.alertsEnabled); put("includeCharging", slot.includeCharging); put("metric", slot.metric.name); put("screenOffOnly", slot.screenOffOnly)
         }) }
         preferences.edit().putString("slots", array.toString()).apply()
     }
@@ -168,6 +183,7 @@ class DrainGuardStore(context: Context) : SQLiteOpenHelper(context, "drainguard.
     private fun JSONObject.toSlot() = MonitorSlot(
         getLong("id"), getString("label"), getInt("minutes"), getDouble("threshold"), optBoolean("enabled", true), optBoolean("alerts", true), optBoolean("includeCharging", false),
         runCatching { SlotMetric.valueOf(optString("metric", SlotMetric.PERCENT.name)) }.getOrDefault(SlotMetric.PERCENT),
+        optBoolean("screenOffOnly", false),
     )
     private fun defaultSlots() = listOf(
         MonitorSlot(60, "Последний час", 60, 5.0),

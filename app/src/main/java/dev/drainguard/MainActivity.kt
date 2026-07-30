@@ -185,9 +185,9 @@ private fun DrainGuardApp(activity: MainActivity) {
         val slotPendingEdit = editingSlot
         if (showAdd || slotPendingEdit != null) AddSlotDialog(slot = slotPendingEdit, onDismiss = { showAdd = false; editingSlot = null }, onDelete = slotPendingEdit?.let { target -> {
             showAdd = false; editingSlot = null; deletingSlot = target
-        } }, onSave = { label, minutes, threshold, alerts, includeCharging, metric ->
+        } }, onSave = { label, minutes, threshold, alerts, includeCharging, metric, screenOffOnly ->
             val edited = editingSlot
-            val updated = MonitorSlot(edited?.id ?: System.currentTimeMillis(), label, minutes, threshold, edited?.enabled ?: true, alerts, includeCharging, metric)
+            val updated = MonitorSlot(edited?.id ?: System.currentTimeMillis(), label, minutes, threshold, edited?.enabled ?: true, alerts, includeCharging, metric, screenOffOnly)
             store.saveSlots(if (edited == null) slots + updated else slots.map { if (it.id == edited.id) updated else it })
             showAdd = false; editingSlot = null; refresh()
         })
@@ -571,6 +571,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
     val danger = slot.enabled && rate != null && rate >= slot.thresholdPerHour && slot.alertsEnabled
     val alertsStatus = if (slot.alertsEnabled) tr("Уведомления вкл.", "Alerts on") else tr("Уведомления вык.", "Alerts off")
     val chargingStatus = if (slot.includeCharging) tr("На зарядке", "While charging") else tr("Без зарядки", "Excluding charging")
+    val screenStatus = if (slot.screenOffOnly) tr("Только экран выключен", "Screen off only") else tr("Любое состояние экрана", "Any screen state")
     val cardColor = when {
         danger -> Color(0xFF472122)
         slot.enabled -> MaterialTheme.colorScheme.surfaceVariant
@@ -613,7 +614,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
             }
 
             Text(
-                "$alertsStatus · $chargingStatus",
+                "$alertsStatus · $chargingStatus · $screenStatus",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -633,7 +634,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
     )
 }
 
-@Composable private fun AddSlotDialog(slot: MonitorSlot?, onDismiss: () -> Unit, onDelete: (() -> Unit)?, onSave: (String, Int, Double, Boolean, Boolean, SlotMetric) -> Unit) {
+@Composable private fun AddSlotDialog(slot: MonitorSlot?, onDismiss: () -> Unit, onDelete: (() -> Unit)?, onSave: (String, Int, Double, Boolean, Boolean, SlotMetric, Boolean) -> Unit) {
     val initialMinutes = slot?.minutes ?: 60
     val initialThreshold = slot?.thresholdPerHour ?: 5.0
     var label by remember(slot) { mutableStateOf(slot?.label ?: "Новый слот") }
@@ -643,6 +644,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
     var thresholdTenths by remember(slot) { mutableIntStateOf(((initialThreshold * 10).roundToInt() % 10).coerceIn(0, 9)) }
     var alerts by remember(slot) { mutableStateOf(slot?.alertsEnabled ?: true) }
     var includeCharging by remember(slot) { mutableStateOf(slot?.includeCharging ?: false) }
+    var screenOffOnly by remember(slot) { mutableStateOf(slot?.screenOffOnly ?: false) }
     var metric by remember(slot) { mutableStateOf(slot?.metric ?: SlotMetric.PERCENT) }
     val fallbackLabel = tr("Слот", "Slot")
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (slot == null) tr("Новый слот", "New slot") else tr("Настроить слот", "Configure slot")) }, text = {
@@ -665,6 +667,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
             }
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = alerts, onCheckedChange = { alerts = it }); Text(tr("Уведомлять при превышении", "Alert when exceeded")) }
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = includeCharging, onCheckedChange = { includeCharging = it }); Text(tr("Учитывать расход при зарядке", "Include drain while charging")) }
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = screenOffOnly, onCheckedChange = { screenOffOnly = it }); Text(tr("Активен только при выключенном экране", "Active only while the screen is off")) }
         }
     }, confirmButton = {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -680,7 +683,7 @@ private fun downsampleForChart(points: List<ChartPoint>, maxPoints: Int = 360): 
                 TextButton(onClick = {
                     val minutes = hours * 60 + minutePart
                     val threshold = thresholdWhole + thresholdTenths / 10.0
-                    if (minutes >= 1) onSave(label.ifBlank { fallbackLabel }, minutes, threshold, alerts, includeCharging, metric)
+                    if (minutes >= 1) onSave(label.ifBlank { fallbackLabel }, minutes, threshold, alerts, includeCharging, metric, screenOffOnly)
                 }) { Text(if (slot == null) tr("Добавить", "Add") else tr("Сохранить", "Save")) }
             }
         }

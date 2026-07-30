@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import dev.drainguard.MainActivity
 import dev.drainguard.R
@@ -78,7 +79,8 @@ class BatteryMonitorService : Service() {
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
         val counterMicroAh = getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
         val chargeMah = counterMicroAh.takeIf { it > 0 }?.div(1000L)
-        return BatterySample(System.currentTimeMillis(), (level * 100f / scale).roundToInt(), charging, intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0), chargeMah)
+        val screenOff = !getSystemService(PowerManager::class.java).isInteractive
+        return BatterySample(System.currentTimeMillis(), (level * 100f / scale).roundToInt(), charging, intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0), chargeMah, screenOff)
     }
 
     private fun ongoingNotification(text: String): Notification = NotificationCompat.Builder(this, CHANNEL_MONITOR)

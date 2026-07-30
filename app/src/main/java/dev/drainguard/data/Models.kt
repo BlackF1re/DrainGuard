@@ -7,6 +7,8 @@ data class BatterySample(
     val temperatureTenthsC: Int,
     /** Remaining charge reported by the fuel gauge. Null when a device does not expose it. */
     val chargeCounterMah: Long? = null,
+    /** Whether the display was off when this sample was collected. */
+    val screenOff: Boolean = false,
 )
 
 data class DiagnosticEvent(val timestamp: Long, val type: String, val detail: String)
@@ -20,6 +22,8 @@ data class MonitorSlot(
     val alertsEnabled: Boolean = true,
     val includeCharging: Boolean = false,
     val metric: SlotMetric = SlotMetric.PERCENT,
+    /** Reject a measurement window that contains any screen-on sample. */
+    val screenOffOnly: Boolean = false,
 )
 
 enum class SlotMetric { PERCENT, MAH }

@@ -5,6 +5,10 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RateCalculatorTest {
+
+    @Test fun `supports an interpolated window boundary`() {
+        assertEquals(4.0, RateCalculator.hourlyDelta(80.0, 79.0, 900_000L, true))
+    }
     @Test fun `calculates percentage delta per hour`() = assertEquals(6.0, RateCalculator.hourlyDelta(75, 69, 3_600_000, true)!!, 0.0001)
     @Test fun `scales a partial interval to an hour`() = assertEquals(10.0, RateCalculator.hourlyDelta(75, 70, 1_800_000, true)!!, 0.0001)
     @Test fun `clamps a gain when charging is excluded`() = assertEquals(0.0, RateCalculator.hourlyDelta(70, 75, 3_600_000, true)!!, 0.0001)
